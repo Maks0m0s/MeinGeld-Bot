@@ -269,6 +269,21 @@ class Storage:
             )
             self.conn.commit()
 
+    def transfer(self, from_category_id, to_category_id, amount_uah_kop, note=""):
+        now = int(time.time())
+        with self._lock:
+            self.conn.execute(
+                "INSERT INTO operations (category_id, delta_uah_kop, note, ref_tx_key, created_at)"
+                " VALUES (?, ?, ?, NULL, ?)",
+                (from_category_id, -abs(amount_uah_kop), note, now),
+            )
+            self.conn.execute(
+                "INSERT INTO operations (category_id, delta_uah_kop, note, ref_tx_key, created_at)"
+                " VALUES (?, ?, ?, NULL, ?)",
+                (to_category_id, abs(amount_uah_kop), note, now),
+            )
+            self.conn.commit()
+
     def save_transaction(self, tx_key, account_id, amount, currency, description, tx_time):
         with self._lock:
             self.conn.execute(

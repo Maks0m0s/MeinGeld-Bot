@@ -55,6 +55,13 @@ class BudgetService:
         )
         return self.storage.get_category(category_id)
 
+    def transfer(self, from_category_id, to_category_id, amount_uah, note=""):
+        amount_kop = int(round(abs(amount_uah) * 100))
+        if amount_kop <= 0:
+            raise ValueError("Amount must be greater than zero")
+        self.storage.transfer(from_category_id, to_category_id, amount_kop, note=note)
+        return self.storage.get_category(from_category_id), self.storage.get_category(to_category_id)
+
     def unannotate_last_for_category(self, category_id):
         return self.storage.unannotate_last_for_category(category_id)
 

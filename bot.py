@@ -166,6 +166,7 @@ class MonoBot:
         return with_nav([
             [InlineKeyboardButton("📈 Income", callback_data="ann:in"),
              InlineKeyboardButton("📉 Spend", callback_data="ann:out")],
+            [InlineKeyboardButton("🔁 Transaction", callback_data="ann:tx")],
             [back_btn("home")],
         ])
 
@@ -329,11 +330,9 @@ class MonoBot:
         return InlineKeyboardMarkup(rows)
 
     def annotate_amount_menu(self, kind, cat_id, currency):
-        rows = [
-            [InlineKeyboardButton(f"{q:,} {currency}", callback_data=f"annamt:{kind}:{cat_id}:{currency}:{q}")]
-            for q in QUICK_AMOUNTS
-        ]
-        rows.append([InlineKeyboardButton("✏️ Other amount", callback_data=f"annother:{kind}:{cat_id}:{currency}")])
+        # no preset amount buttons (per user request) - just ask for manual input
+        rows = []
+        rows.append([InlineKeyboardButton("✏️ Enter amount", callback_data=f"annother:{kind}:{cat_id}:{currency}")])
         rows.append([back_btn(f"anncat:{kind}:{cat_id}"), home_btn()])
         return InlineKeyboardMarkup(rows)
 
@@ -367,6 +366,76 @@ class MonoBot:
             )
             return
 
+        if step == "tx":
+            cats = await asyncio.to_thread(self.budget.categories)
+            if len(cats) < 2:
+                await query.edit_message_text(
+                    "🚫 Need at least 2 categories for a transfer.",
+                    reply_markup=self.annotate_kind_menu(),
+                )
+                return
+            rows = [
+                [InlineKeyboardButton(f"🏷 {c['name']}", callback_data=f"annfrom:{c['id']}")]
+                for c in cats
+            ]
+            rows.append([back_btn("ann:start"), home_btn()])
+            await query.edit_message_text(
+                "🔁 *Transaction*\n\nFrom which category?",
+                parse_mode="Markdown",
+                reply_markup=InlineKeyboardMarkup(rows),
+            )
+            return
+
+        if step == "annfrom":
+            from_id = int(rest[0])
+            from_cat = await asyncio.to_thread(self.storage.get_category, from_id)
+            cats = await asyncio.to_thread(self.budget.categories)
+            rows = [
+                [InlineKeyboardButton(f"🏷 {c['name']}", callback_data=f"annto:{from_id}:{c['id']}")]
+                for c in cats if c["id"] != from_id
+            ]
+            rows.append([back_btn("ann:tx"), home_btn()])
+            await query.edit_message_text(
+                f"🔁 *Transaction*\n\nFrom: _{from_cat['name']}_\nTo which category?",
+                parse_mode="Markdown",
+                reply_markup=InlineKeyboardMarkup(rows),
+            )
+            return
+
+        if step == "annto":
+            from_id = int(rest[0])
+            to_id = int(rest[1])
+            from_cat = await asyncio.to_thread(self.storage.get_category, from_id)
+            to_cat = await asyncio.to_thread(self.storage.get_category, to_id)
+            rows = [
+                [InlineKeyboardButton(f"{flag(c)} {c}", callback_data=f"anntxcur:{from_id}:{to_id}:{c}")]
+                for c in ANNOTATE_CURRENCIES
+            ]
+            rows.append([back_btn(f"annfrom:{from_id}"), home_btn()])
+            await query.edit_message_text(
+                f"🔁 *Transaction*\n\nFrom: _{from_cat['name']}_\nTo: _{to_cat['name']}_\n\n💱 Currency?",
+                parse_mode="Markdown",
+                reply_markup=InlineKeyboardMarkup(rows),
+            )
+            return
+
+        if step == "anntxcur":
+            from_id = int(rest[0])
+            to_id = int(rest[1])
+            currency = rest[2]
+            from_cat = await asyncio.to_thread(self.storage.get_category, from_id)
+            to_cat = await asyncio.to_thread(self.storage.get_category, to_id)
+            self.set_state(chat_id, "transfer_amount", from_id=from_id, to_id=to_id, currency=currency)
+            await query.edit_message_text(
+                f"🔁 *Transaction*\n\nFrom: _{from_cat['name']}_\nTo: _{to_cat['name']}_\n\n"
+                f"🔢 Send the amount in {flag(currency)} {currency}:",
+                parse_mode="Markdown",
+            )
+            await query.message.reply_text(
+                f"✏️ Type the amount ({currency}):", reply_markup=CANCEL_KB
+            )
+            return
+
         kind = rest[0]
         kind_label = "📈 Income" if kind == "in" else "📉 Spend"
 
@@ -382,11 +451,12 @@ class MonoBot:
         elif step == "anncur":
             cat_id = int(rest[1])
             currency = rest[2]
+            self.set_state(chat_id, "annotate_amount", kind=kind, category_id=cat_id, currency=currency)
             await query.edit_message_text(
-                f"✏️ {kind_label}\n\n💰 Amount in {flag(currency)} {currency}?",
+                f"✏️ {kind_label}\n\n🔢 Send the amount in {flag(currency)} {currency}:",
                 parse_mode="Markdown",
-                reply_markup=self.annotate_amount_menu(kind, cat_id, currency),
             )
+            await query.message.reply_text("✏️ Type the amount:", reply_markup=CANCEL_KB)
 
         elif step == "annamt":
             cat_id = int(rest[1])
@@ -457,6 +527,54 @@ class MonoBot:
                 await update.message.reply_text("⚠️ Send a number, e.g. `250`", parse_mode="Markdown")
                 return True
             await self.finish_annotate_amount_state(update, state, amount)
+            return True
+
+        if kind == "transfer_amount":
+            try:
+                amount = float(text.replace(",", "."))
+            except ValueError:
+                await update.message.reply_text("⚠️ Send a number, e.g. `250`", parse_mode="Markdown")
+                return True
+            if amount <= 0:
+                await update.message.reply_text("⚠️ Amount must be greater than zero", parse_mode="Markdown")
+                return True
+            currency = state.get("currency", "UAH")
+            uah_amount = amount
+            if currency != "UAH":
+                rates = await self.get_rates()
+                if not rates:
+                    await update.message.reply_text(
+                        f"⚠️ Rates unavailable: {self.api.last_error}", reply_markup=MAIN_MENU
+                    )
+                    return True
+                try:
+                    uah_amount = self.api.convert(rates, currency, "UAH", amount)
+                except ValueError as ex:
+                    await update.message.reply_text(f"⚠️ {ex}", reply_markup=MAIN_MENU)
+                    return True
+            self.pop_state(chat_id)
+            from_cat = await asyncio.to_thread(self.storage.get_category, state["from_id"])
+            to_cat = await asyncio.to_thread(self.storage.get_category, state["to_id"])
+            if from_cat is None or to_cat is None:
+                await update.message.reply_text("⚠️ Category not found", reply_markup=MAIN_MENU)
+                return True
+            try:
+                await asyncio.to_thread(
+                    self.budget.transfer, state["from_id"], state["to_id"], uah_amount,
+                    f"Transfer ({amount:g} {currency})" if currency != "UAH" else "Transfer between categories",
+                )
+            except ValueError as ex:
+                await update.message.reply_text(f"⚠️ {ex}", reply_markup=MAIN_MENU)
+                return True
+            await update.message.reply_text(
+                f"🔁 *Transaction*\n"
+                f"From: _{from_cat['name']}_\n"
+                f"To: _{to_cat['name']}_\n"
+                f"✅ Moved: *{flag(currency)} {amount:g} {currency}* "
+                f"({fmt_uah(int(round(uah_amount * 100)))})",
+                parse_mode="Markdown",
+                reply_markup=MAIN_MENU,
+            )
             return True
 
         if kind == "convert_amount":
@@ -543,7 +661,7 @@ class MonoBot:
 
         if section == "home":
             await self.go_home(query)
-        elif section in ("ann", "anncat", "anncur", "annamt", "annother"):
+        elif section in ("ann", "anncat", "anncur", "annamt", "annother", "annfrom", "annto", "anntxcur"):
             await self.handle_annotate_cb(query, chat_id, data)
         elif section == "sec":
             self.pop_state(chat_id)
@@ -606,12 +724,15 @@ class MonoBot:
             if not balances:
                 await query.edit_message_text("🚫 No categories yet", reply_markup=self.budget_menu())
                 return
+            rates = await self.get_rates()
             lines = []
             for row in balances:
                 emoji = "🟢" if row["balance"] >= 0 else "🔴"
-                lines.append(f"{emoji} *{row['name']}*: {fmt_uah(row['balance'])}")
+                uah_line, eur_line = self.fmt_uah_eur_lines(row["balance"], rates)
+                lines.append(f"{emoji} *{row['name']}*\n {uah_line}\n {eur_line}")
             total = sum(row["balance"] for row in balances)
-            lines.append(f"\n{'🟢' if total >= 0 else '🔴'} *Total: {fmt_uah(total)}*")
+            uah_line, eur_line = self.fmt_uah_eur_lines(total, rates)
+            lines.append(f"\n{'🟢' if total >= 0 else '🔴'} *Total*\n {uah_line}\n {eur_line}")
             await query.edit_message_text("💰 *Budget balances*\n\n" + "\n".join(lines),
                                           parse_mode="Markdown", reply_markup=self.budget_menu())
 
@@ -677,6 +798,18 @@ class MonoBot:
             return fmt_uah(int(round(uah * 100)))
         except Exception:
             return fmt_amount(amount_kop, currency)
+
+    def fmt_uah_eur_lines(self, kop, rates):
+        sign = "+" if kop >= 0 else "−"
+        uah_line = f"🇺🇦 {sign}{abs(kop) / 100:.2f} ₴"
+        if not rates:
+            return uah_line, "🇪🇺 —"
+        try:
+            eur = self.api.convert(rates, "UAH", "EUR", abs(kop) / 100.0)
+            eur_line = f"🇪🇺 {sign}{eur:.2f} €"
+            return uah_line, eur_line
+        except Exception:
+            return uah_line, "🇪🇺 —"
 
     async def prompt_category(self, chat_id, tx):
         tx_key = tx["tx_key"]
@@ -910,12 +1043,15 @@ class MonoBot:
         if not balances:
             await update.message.reply_text("🚫 No categories yet", reply_markup=MAIN_MENU)
             return
+        rates = await self.get_rates()
         lines = []
         for row in balances:
             emoji = "🟢" if row["balance"] >= 0 else "🔴"
-            lines.append(f"{emoji} *{row['name']}*: {fmt_uah(row['balance'])}")
+            uah_line, eur_line = self.fmt_uah_eur_lines(row["balance"], rates)
+            lines.append(f"{emoji} *{row['name']}*\n {uah_line}\n {eur_line}")
         total = sum(row["balance"] for row in balances)
-        lines.append(f"\n{'🟢' if total >= 0 else '🔴'} *Total: {fmt_uah(total)}*")
+        uah_line, eur_line = self.fmt_uah_eur_lines(total, rates)
+        lines.append(f"\n{'🟢' if total >= 0 else '🔴'} *Total*\n {uah_line}\n {eur_line}")
         await update.message.reply_text("💰 *Budget*\n\n" + "\n".join(lines),
                                         parse_mode="Markdown", reply_markup=MAIN_MENU)
 
